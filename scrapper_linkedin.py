@@ -1887,7 +1887,7 @@ def save_pending_questions(db, candidate, pending):
 
 def record_form_failure(tab, db, candidate, title, trace, result, reason, model_events, saved):
     pending = []
-    if result == "sin enviar" and trace.stage != "abrir":
+    if result == "sin enviar" and trace.stage in ("rellenar campos", "validar campos", "avanzar", "enviar"):
         try:
             pending = pending_form_questions(candidate, application_dialog(tab, candidate))
         except (PageTimeout, CyclePaused, *STALE_CONTROL):
@@ -1897,7 +1897,7 @@ def record_form_failure(tab, db, candidate, title, trace, result, reason, model_
     for question in pending:
         key = question.role, question.label
         if question.invalid:
-            field_reasons[key] = "LinkedIn marcó el campo como inválido"
+            field_reasons.setdefault(key, "LinkedIn marcó el campo como inválido")
         elif question.role in ("ComboBox", "Spinner"):
             field_reasons.setdefault(key, "tipo de control sin llenado automático")
         else:
@@ -1973,7 +1973,7 @@ def cv_field_updates(dialog, roles, saved=None):
                     yield "CheckBox", box, ""
 
 
-def fill_cv_fields(tab, candidate, dialog, roles, lm=None, saved=None):
+def fill_cv_fields(tab, candidate, dialog, roles, lm=None, saved=None, trace=None):
     filled = 0
     filled_from_txt = 0
     filled_by_lm = 0
@@ -1983,6 +1983,7 @@ def fill_cv_fields(tab, candidate, dialog, roles, lm=None, saved=None):
         dialog = application_dialog(tab, candidate)
         if dialog is None:
             break
+        active_field = None
         try:
             update = next((item for item in manual_field_updates(dialog, candidate, saved, lm)
                            if item[1].element_info.runtime_id not in attempted), None)
@@ -1997,6 +1998,8 @@ def fill_cv_fields(tab, candidate, dialog, roles, lm=None, saved=None):
             if update is None:
                 break
             role, control, value = update
+            label = question_label(field_labels(control)) if trace is not None else ""
+            active_field = role, label or "(Pregunta sin etiqueta accesible en Opera)"
             attempted.add(control.element_info.runtime_id)
             if role == "Edit":
                 success = tab.fill_edit(control, value)
@@ -2004,10 +2007,18 @@ def fill_cv_fields(tab, candidate, dialog, roles, lm=None, saved=None):
                 success = tab.select_radio(control)
             else:
                 success = tab.check_box(control)
+            if trace is not None and not success:
+                trace.errors.append((*active_field, "Opera no confirmó el cambio del campo"))
             filled += int(success)
             filled_by_lm += int(success and used_lm)
             filled_from_txt += int(success and used_txt)
+        except PageTimeout as error:
+            if trace is not None and active_field is not None:
+                trace.errors.append((*active_field, str(error)))
+            raise
         except STALE_CONTROL:
+            if trace is not None and active_field is not None:
+                trace.errors.append((*active_field, "Opera dejó de exponer el control durante el llenado"))
             break
     if filled:
         logging.info("Vacante %s: completé %s campos, %s con respuestas del TXT y %s generados con LM Studio.",
@@ -2046,7 +2057,8 @@ def open_application(tab, candidate):
     return wait_for(lambda: application_dialog(tab, candidate), 6)
 
 
-def apply(tab, db, candidate, roles, lm=None, saved=None):
+def apply(tab, db, candidate, roles, lm=None, saved=None, trace=None):
+    trace = trace if trace is not None else FormTrace()
     logging.info("Vacante %s: esperando antes de abrir Solicitud sencilla.", candidate)
     dialog = open_application(tab, candidate)
     if dialog is None:
@@ -2055,11 +2067,14 @@ def apply(tab, db, candidate, roles, lm=None, saved=None):
     resume_selected = False
     steps = 0
     while steps < 12:
+        trace.step = steps + 1
+        trace.stage = "leer formulario"
         tab.before_action(tab.click_delay)
         dialog = wait_for(lambda: application_dialog(tab, candidate), 4)
         if dialog is None:
             return "el formulario se cerró durante la espera"
         if not resume_selected:
+            trace.stage = "verificar CV"
             selected = first_resume(tab, dialog)
             if selected is False:
                 return "no pude verificar el primer CV"
@@ -2067,15 +2082,18 @@ def apply(tab, db, candidate, roles, lm=None, saved=None):
                 resume_selected = True
                 logging.info("Vacante %s: primer CV verificado.", candidate)
 
-        dialog = fill_cv_fields(tab, candidate, dialog, roles, lm, saved)
+        trace.stage = "rellenar campos"
+        dialog = fill_cv_fields(tab, candidate, dialog, roles, lm, saved, trace)
         if dialog is None:
             return "formulario cerrado sin enviar"
+        trace.stage = "validar campos"
         _, missing, invalid = form_fields(dialog)
         if missing or invalid:
             return "omitida: quedaron campos obligatorios sin completar o inválidos"
 
         send = named_controls(dialog, "Button", SUBMIT)
         if send:
+            trace.stage = "enviar"
             if not resume_selected or len(send) != 1:
                 return "falta verificar el CV o el botón de envío"
             if not send[0].is_enabled():
@@ -2110,12 +2128,14 @@ def apply(tab, db, candidate, roles, lm=None, saved=None):
                     or named_controls(document, "Group", SUCCESS)
                 )
 
+            trace.stage = "confirmar envío"
             if not wait_for(confirmation, 9):
                 return "envío pendiente de verificar en LinkedIn"
             db.execute("UPDATE attempts SET status = 'enviada' WHERE job_id = ?", (candidate,))
             db.commit()
             return "enviada"
 
+        trace.stage = "avanzar"
         advance = named_controls(dialog, "Button", REVIEW) or named_controls(dialog, "Button", NEXT)
         if len(advance) != 1:
             return "no pude identificar el botón para avanzar"
@@ -2163,6 +2183,7 @@ def report_search_metrics(metrics, outcomes):
 def run_cycle(tab, db, args, roles, lm=None, saved=None):
     metrics = {}
     outcomes = {}
+    form_results = Counter()
     try:
         session_document(tab)
         for candidate, title in discover(tab, args.pages, metrics):
@@ -2185,22 +2206,38 @@ def run_cycle(tab, db, args, roles, lm=None, saved=None):
                 outcomes[candidate] = "cumple"
                 logging.info("%s | %s/view/%s/", page_title or title, JOBS, candidate)
                 if not args.dry_run:
+                    trace = FormTrace()
+                    model_before = lm.form_diagnostics.copy() if lm is not None else Counter()
+                    failure = None
                     try:
-                        result = apply(tab, db, candidate, roles, lm, saved)
+                        result = apply(tab, db, candidate, roles, lm, saved, trace)
                         logging.info("Vacante %s: %s", candidate, result)
-                        if result.startswith("omitida:"):
-                            dialog = application_dialog(tab, candidate)
-                            if dialog is not None and save_pending_questions(db, candidate, dialog):
-                                try:
-                                    export_pending_questions(db, PENDING_QUESTIONS_FILE, saved)
-                                except OSError:
-                                    logging.warning("No pude actualizar el TXT de preguntas pendientes. "
-                                                    "Las preguntas siguen guardadas en el historial local.")
-                        elif result == "enviada":
+                        if result == "enviada":
+                            form_results["enviada"] += 1
                             db.execute("DELETE FROM pending_questions WHERE job_id = ?", (candidate,))
                             db.commit()
+                        elif result != "ya se registró un intento":
+                            state = "envío sin confirmar" if trace.stage == "confirmar envío" else "sin enviar"
+                            failure = state, result
                     except (PageTimeout, *STALE_CONTROL) as error:
                         logging.warning("Vacante %s: %s", candidate, error)
+                        reason = str(error) if isinstance(error, PageTimeout) else (
+                            f"Opera dejó de exponer un control ({type(error).__name__})"
+                        )
+                        failure = "sin enviar", reason
+                    except CyclePaused as error:
+                        failure = "ciclo en pausa", str(error)
+                        raise
+                    except KeyboardInterrupt:
+                        failure = "interrumpido", "el usuario detuvo el ciclo"
+                        raise
+                    finally:
+                        if failure is not None:
+                            state, reason = failure
+                            form_results[state] += 1
+                            model_events = lm.form_diagnostics - model_before if lm is not None else Counter()
+                            record_form_failure(tab, db, candidate, page_title or title, trace, state,
+                                                reason, model_events, saved)
             if db.execute("SELECT 1 FROM attempts WHERE job_id = ?", (candidate,)).fetchone():
                 logging.info("Pausa de %s segundos tras el intento de envío.", args.delay_seconds)
                 time.sleep(args.delay_seconds)
@@ -2209,6 +2246,12 @@ def run_cycle(tab, db, args, roles, lm=None, saved=None):
         report_search_metrics(metrics, outcomes)
         logging.info("Vacantes remotas verificadas con Solicitud sencilla: %s",
                      sum(outcome == "cumple" for outcome in outcomes.values()))
+        if not args.dry_run:
+            logging.info("Postulaciones del ciclo | enviadas=%s | sin enviar=%s | envíos sin confirmar=%s "
+                         "| en pausa o interrumpidas=%s",
+                         form_results["enviada"], form_results["sin enviar"],
+                         form_results["envío sin confirmar"],
+                         form_results["ciclo en pausa"] + form_results["interrumpido"])
 
 
 def pending_question_groups(db, saved):
