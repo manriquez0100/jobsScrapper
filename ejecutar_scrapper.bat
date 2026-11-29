@@ -1,8 +1,11 @@
 @echo off
 setlocal
-python -B "%~dp0scrapper_linkedin.py" --interval-minutes 30 %*
-if errorlevel 1 (
+pushd "%~dp0" || exit /b 1
+python -B "scrapper_linkedin.py" --interval-minutes 30 %*
+set "SCRAPPER_EXIT=%errorlevel%"
+popd
+if not "%SCRAPPER_EXIT%"=="0" (
     echo El scrapper termino con un error. Revisa el mensaje anterior.
     pause
-    exit /b 1
 )
+exit /b %SCRAPPER_EXIT%
